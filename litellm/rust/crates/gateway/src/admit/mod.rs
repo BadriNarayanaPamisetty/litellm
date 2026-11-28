@@ -400,6 +400,28 @@ impl Admit {
         }))
     }
 
+    async fn with_customer(
+        &self,
+        caller: Authenticated<NativeRows>,
+        identity: &litellm_gateway_auth_core::customer::CustomerIdentity,
+    ) -> Result<Authenticated<NativeRows>, Reason> {
+        let EndUsers::Store(store) = &self.end_users else {
+            return Err(Reason::new(Refused::Credential, "customer_hierarchy"));
+        };
+        let caller = store
+            .with_customer_hierarchy(Caller::clone(&caller), identity)
+            .await
+            .map_err(|_| Reason::new(Refused::Credential, "customer_hierarchy"))?;
+        if caller
+            .customer_hierarchy
+            .as_deref()
+            .is_none_or(|hierarchy| !crate::callbacks::customer::supported(hierarchy))
+        {
+            return Err(Reason::new(Refused::Credential, "customer_policy"));
+        }
+        Ok(caller.into())
+    }
+
     /// The body is read only for a request that passes every other check, and parsed once: an
     /// admitted request carries it parsed, as the [`JsonObject`] the route takes. A refused request
     /// keeps the bytes the client sent and carries nothing more. A request the proxy's allowlists
@@ -423,6 +445,10 @@ impl Admit {
         {
             return Ok(Request::from_parts(parts, body));
         }
+        let customer = match checks::customer_identity(&parts.headers) {
+            Ok(customer) => customer,
+            Err(reason) => return Err(refused(parts, body, reason)),
+        };
         let authenticated = self.auth.authenticate_parts(&parts).await;
         if let Some(reason) = checks::CALLER
             .iter()
@@ -457,6 +483,13 @@ impl Admit {
             return Err(refused(parts, body, reason));
         }
         if let Ok(caller) = authenticated {
+            let caller = match customer.as_ref() {
+                Some(identity) => match Box::pin(self.with_customer(caller, identity)).await {
+                    Ok(caller) => caller,
+                    Err(reason) => return Err(refused(parts, body, reason)),
+                },
+                None => caller,
+            };
             match self.with_end_user(caller, &fields).await {
                 Ok(caller) => {
                     match Box::pin(self.budget_fallback(&caller, &fields, parts.uri.path())).await {

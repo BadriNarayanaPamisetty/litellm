@@ -63,7 +63,7 @@ pub(super) fn charged(identity: &Authenticated<NativeRows>) -> Charged {
                 project,
             },
         end_user,
-        customer_hierarchy: _,
+        customer_hierarchy,
     } = &**identity;
     let (key_hash, key_alias, user_id) = match credential {
         Credential::MasterKey => (
@@ -90,6 +90,7 @@ pub(super) fn charged(identity: &Authenticated<NativeRows>) -> Charged {
         project: project.as_ref().map(Named::label),
         end_user_id: end_user.end_user_id.clone(),
         end_user_max_budget: end_user.budget.max,
+        customer_hierarchy: customer_hierarchy.clone(),
     }
 }
 

@@ -6,6 +6,7 @@ use axum::http::{
     request::Parts,
 };
 use litellm_config::LiteLlmSettings;
+use litellm_gateway_auth_core::customer::CustomerIdentity;
 
 use super::{Admit, Reason, Refused, config::messages_only};
 
@@ -13,6 +14,42 @@ const MESSAGES: &str = "/v1/messages";
 const CALL_ID: &str = "x-litellm-call-id";
 const FORWARDED_FOR: &str = "x-forwarded-for";
 const CLAUDE_CODE: [&str; 2] = ["claude-cli/", "claude-code/"];
+const CUSTOMER_ORG: &str = "x-litellm-customer-org-alias";
+const CUSTOMER_MEMBER: &str = "x-litellm-customer-member-id";
+const CUSTOMER_TEAM: &str = "x-litellm-customer-team-id";
+
+pub(in crate::admit) fn customer_identity(
+    headers: &HeaderMap,
+) -> Result<Option<CustomerIdentity>, Reason> {
+    let read = |name| {
+        let mut values = headers.get_all(name).iter();
+        match (values.next(), values.next()) {
+            (None, _) => Ok(None),
+            (Some(value), None) => value
+                .to_str()
+                .map(|text| {
+                    let text = text.trim_matches(litellm_python_compat::unicode::isspace);
+                    (!text.is_empty()).then(|| text.to_owned())
+                })
+                .map_err(|_| Reason::new(Refused::Headers, "customer_identity")),
+            _ => Err(Reason::new(Refused::Headers, "customer_identity")),
+        }
+    };
+    let organization_alias = read(CUSTOMER_ORG)?;
+    let member_id = read(CUSTOMER_MEMBER)?;
+    let team_id = read(CUSTOMER_TEAM)?;
+    if organization_alias.is_none() && member_id.is_none() {
+        if headers.contains_key(CUSTOMER_TEAM) {
+            return Err(Reason::new(Refused::Headers, "proxy_header"));
+        }
+        return Ok(None);
+    }
+    Ok(Some(CustomerIdentity {
+        organization_alias,
+        member_id,
+        team_id,
+    }))
+}
 
 /// The native app serves `POST /v1/messages` and nothing else, and not even that when a setting
 /// Python reads only there is on.
@@ -39,10 +76,10 @@ pub(super) fn headers(admit: &Admit, request: &Parts) -> Option<Reason> {
     [
         (
             "proxy_header",
-            headers
-                .keys()
-                .map(|name| name.as_str())
-                .any(|name| name.starts_with("x-litellm-") && name != CALL_ID),
+            headers.keys().map(|name| name.as_str()).any(|name| {
+                name.starts_with("x-litellm-")
+                    && ![CALL_ID, CUSTOMER_ORG, CUSTOMER_MEMBER, CUSTOMER_TEAM].contains(&name)
+            }),
         ),
         ("content_encoding", headers.contains_key(CONTENT_ENCODING)),
         (

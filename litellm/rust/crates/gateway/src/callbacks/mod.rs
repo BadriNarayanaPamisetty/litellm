@@ -8,6 +8,7 @@
 pub mod budget_check;
 mod budget_price;
 pub(crate) mod budgets;
+pub(crate) mod customer;
 mod fields;
 pub mod hosted;
 pub(crate) mod model_budget;
