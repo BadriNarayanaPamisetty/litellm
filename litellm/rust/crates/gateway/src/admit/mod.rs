@@ -477,7 +477,6 @@ impl Admit {
         let over_its_caller = authenticated.as_ref().ok().and_then(|caller| {
             self.model_access(caller, &fields)
                 .or_else(|| self.access_group_budget(caller))
-                .or_else(|| token_estimate(caller, parts.uri.path(), &mut fields))
         });
         if let Some(reason) = over_its_caller {
             return Err(refused(parts, body, reason));
@@ -492,6 +491,9 @@ impl Admit {
             };
             match self.with_end_user(caller, &fields).await {
                 Ok(caller) => {
+                    if let Some(reason) = token_estimate(&caller, parts.uri.path(), &mut fields) {
+                        return Err(refused(parts, body, reason));
+                    }
                     match Box::pin(self.budget_fallback(&caller, &fields, parts.uri.path())).await {
                         Ok(Some(rewritten)) => fields = rewritten,
                         Ok(None) => {}
