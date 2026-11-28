@@ -7,11 +7,16 @@
 //! same status, so the cooldown rules read both alike. The Python proxy differs: it records a
 //! stream that goes out with an error event as served, unless another attempt took it over.
 
-use std::{future::Future, sync::Arc};
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+};
 
 use bytes::Bytes;
 use futures_util::{
-    StreamExt, TryStreamExt,
+    Stream, StreamExt, TryStreamExt,
     stream::{self, BoxStream},
 };
 use litellm_framer::sse::SseBlock;
@@ -20,6 +25,7 @@ use litellm_inference::Error as InferenceError;
 use litellm_router_core::{
     AttemptError, Deployment, FailureKind, FailureReport, Router, RouterCache, SuccessReport,
 };
+use parking_lot::Mutex;
 
 use crate::{
     Gateway, routing,
@@ -72,6 +78,73 @@ struct Watched<E> {
     counted: Option<Counts>,
 }
 
+type Collected = Arc<Mutex<Option<Counts>>>;
+
+struct Accounted<E, D: FnOnce(Counts)> {
+    blocks: Option<BoxStream<'static, Result<SseBlock, E>>>,
+    collected: Collected,
+    disconnected: Option<D>,
+}
+
+impl<E, D: FnOnce(Counts) + Unpin> Stream for Accounted<E, D> {
+    type Item = Result<SseBlock, E>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.blocks
+            .as_mut()
+            .map_or(Poll::Ready(None), |blocks| blocks.poll_next_unpin(cx))
+    }
+}
+
+impl<E, D: FnOnce(Counts)> Drop for Accounted<E, D> {
+    fn drop(&mut self) {
+        drop(self.blocks.take());
+        if let Some(counts) = self.collected.lock().take()
+            && let Some(report) = self.disconnected.take()
+        {
+            report(counts);
+        }
+    }
+}
+
+/// Report completion or a disconnect with usage. Once taken, accounting runs to completion
+/// even if HTTP drops the body while the callbacks are still running.
+pub(crate) fn accounted<E, R, F>(
+    blocks: BoxStream<'static, Result<SseBlock, E>>,
+    read: Read,
+    broke: fn(&E) -> AttemptError,
+    report: R,
+) -> BoxStream<'static, Result<SseBlock, E>>
+where
+    E: Send + 'static,
+    R: Fn(Outcome) -> F + Send + Sync + 'static,
+    F: Future<Output = ()> + Send + 'static,
+{
+    let collected = Collected::default();
+    let report = Arc::new(report);
+    let on_end = report.clone();
+    let blocks = watch(
+        blocks,
+        read,
+        broke,
+        Some(collected.clone()),
+        move |outcome| {
+            let job = litellm_call_scope::spawn_in_call(on_end(outcome));
+            async move {
+                let _ = job.await;
+            }
+        },
+    );
+    Accounted {
+        blocks: Some(blocks),
+        collected,
+        disconnected: Some(move |counts| {
+            litellm_call_scope::spawn_in_call(report(Ok(counts)));
+        }),
+    }
+    .boxed()
+}
+
 /// `blocks` as they are, with `report` told how the stream went: once, and never for a stream
 /// that is dropped before its outcome is known.
 pub(crate) fn watched<E, R, F>(
@@ -85,41 +158,68 @@ where
     R: Fn(Outcome) -> F + Send + Sync + 'static,
     F: Future<Output = ()> + Send,
 {
+    watch(blocks, read, broke, None, report)
+}
+
+fn watch<E, R, F>(
+    blocks: BoxStream<'static, Result<SseBlock, E>>,
+    read: Read,
+    broke: fn(&E) -> AttemptError,
+    collected: Option<Collected>,
+    report: R,
+) -> BoxStream<'static, Result<SseBlock, E>>
+where
+    E: Send + 'static,
+    R: Fn(Outcome) -> F + Send + Sync + 'static,
+    F: Future<Output = ()> + Send,
+{
     let watched = Watched {
         blocks,
         counted: Some(Counts::default()),
     };
-    stream::unfold((watched, report), move |(watched, report)| async move {
-        let Watched {
-            mut blocks,
-            counted,
-        } = watched;
-        let block = blocks.next().await;
-        let (counted, outcome) = match (&block, counted) {
-            (_, None) => (None, None),
-            (Some(Ok(block)), Some(counted)) => {
-                match block.event.as_ref().map(|event| read(&event.data)) {
-                    Some(Reading {
-                        kind: Kind::Failed { status, answer },
-                        ..
-                    }) => (
-                        None,
-                        Some(Err(AttemptError::from_provider(status, &answer, None))),
-                    ),
-                    Some(Reading {
-                        usage: Some(usage), ..
-                    }) => (Some(usage.over(counted)), None),
-                    Some(Reading { usage: None, .. }) | None => (Some(counted), None),
+    stream::unfold(
+        (watched, collected, report),
+        move |(watched, collected, report)| async move {
+            let Watched {
+                mut blocks,
+                counted,
+            } = watched;
+            let block = blocks.next().await;
+            let (counted, outcome) = match (&block, counted) {
+                (_, None) => (None, None),
+                (Some(Ok(block)), Some(counted)) => {
+                    match block.event.as_ref().map(|event| read(&event.data)) {
+                        Some(Reading {
+                            kind: Kind::Failed { status, answer },
+                            ..
+                        }) => (
+                            None,
+                            Some(Err(AttemptError::from_provider(status, &answer, None))),
+                        ),
+                        Some(Reading {
+                            usage: Some(usage), ..
+                        }) => {
+                            let counted = usage.over(counted);
+                            if let Some(collected) = &collected {
+                                *collected.lock() = Some(counted);
+                            }
+                            (Some(counted), None)
+                        }
+                        Some(Reading { usage: None, .. }) | None => (Some(counted), None),
+                    }
                 }
+                (Some(Err(error)), Some(_)) => (None, Some(Err(broke(error)))),
+                (None, Some(counted)) => (None, Some(Ok(counted))),
+            };
+            if let Some(outcome) = outcome {
+                if let Some(collected) = &collected {
+                    collected.lock().take();
+                }
+                report(outcome).await;
             }
-            (Some(Err(error)), Some(_)) => (None, Some(Err(broke(error)))),
-            (None, Some(counted)) => (None, Some(Ok(counted))),
-        };
-        if let Some(outcome) = outcome {
-            report(outcome).await;
-        }
-        Some((block?, (Watched { blocks, counted }, report)))
-    })
+            Some((block?, (Watched { blocks, counted }, collected, report)))
+        },
+    )
     .boxed()
 }
 
@@ -276,5 +376,32 @@ mod tests {
             heard(vec![Ok(START), Ok(DELTA), Ok(STOP)], read_event, 2).await,
             (2, vec![])
         );
+    }
+
+    #[rstest]
+    #[case::disconnect(2, 12)]
+    #[case::eof(4, 12)]
+    #[case::no_usage(0, 0)]
+    #[tokio::test]
+    async fn accounting_receives_collected_usage_once(#[case] take: usize, #[case] total: u64) {
+        let (send, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let chunks = stream::iter([START, DELTA, STOP])
+            .map(|frame| Ok::<_, Dropped>(Bytes::from_static(frame.as_bytes())));
+        let delivered = accounted(
+            sse::blocks(chunks).boxed(),
+            read_event,
+            dropped,
+            move |outcome| {
+                let send = send.clone();
+                async move { send.send(outcome.unwrap().total()).unwrap() }
+            },
+        )
+        .take(take)
+        .count()
+        .await;
+
+        assert_eq!(delivered, take.min(3));
+        assert_eq!(received.recv().await, (total != 0).then_some(total));
+        assert_eq!(received.recv().await, None);
     }
 }

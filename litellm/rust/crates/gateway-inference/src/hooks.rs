@@ -12,6 +12,7 @@ use axum::{http::StatusCode, response::Response};
 use futures_util::{StreamExt, stream};
 use litellm_framer::sse::SseBlock;
 use litellm_gateway_auth::Authenticated;
+use litellm_host::interceptors::Cost;
 use litellm_llms_types::formats::chat_completions::ChatCompletionsUsage;
 use litellm_router_core::Deployment;
 use serde_json::{Map, Value};
@@ -91,12 +92,10 @@ pub struct ServedCall {
 /// - [`response_headers`](Self::response_headers) on every served answer
 ///   (`post_call_response_headers_hook`)
 /// - [`succeeded`](Self::succeeded) once the call is done: a complete answer after it goes out, a
-///   stream when it ends (the success log)
+///   stream when it ends or disconnects with usage (the success log)
 /// - [`failed`](Self::failed) for a call that ends on an error, a refusal by a hook included
 ///   (`post_call_failure_hook`, then the failure log)
 ///
-/// A stream the client drops before its end tells neither `succeeded` nor `failed`, so a callback
-/// that holds something for the call gives it back when its state for the request is dropped.
 /// Accepted difference: an attempt a retry or a fallback answered for is not logged as a
 /// failure, since the route only hears how its call ended.
 pub trait CallHooks: Send + Sync + 'static {
@@ -206,8 +205,8 @@ impl StreamSeen {
 }
 
 /// Runs the post-call hooks on the `outcome` that served a call of route `E`, which `served` says
-/// served it. A complete answer tells what it counted, and a stream tells how it went once it
-/// ends, through the same `stream_outcome::watched` the router hears it from.
+/// served it. A complete answer tells what it counted, and a stream reports its outcome or the
+/// usage collected before a disconnect.
 pub(crate) async fn post_call<E: Endpoint, K: CallHooks>(
     hooks: &Arc<K>,
     outcome: &mut E::Output,
@@ -230,6 +229,15 @@ pub(crate) async fn post_call<E: Endpoint, K: CallHooks>(
             }),
         });
     };
+    record::read(|entries| {
+        if let Some(Cost::Metered(meter)) = entries
+            .attempt
+            .as_ref()
+            .and_then(|attempt| attempt.cost.as_ref())
+        {
+            meter.enable_partial_settlement();
+        }
+    });
     hooks.response_headers().await;
     let post_call = PostCall { success_log: None };
     let hooks = hooks.clone();
@@ -244,7 +252,7 @@ pub(crate) async fn post_call<E: Endpoint, K: CallHooks>(
             }
         })
         .boxed();
-    *chunks = stream_outcome::watched(
+    *chunks = stream_outcome::accounted(
         unwatched,
         read,
         stream_outcome::broke,

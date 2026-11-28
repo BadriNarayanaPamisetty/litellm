@@ -185,6 +185,7 @@ impl CallPricing {
             response_model: None,
             thinking: false,
             delta_last: false,
+            ended: false,
         };
         futures_util::stream::unfold((chunks, Some(watch)), |(mut chunks, watch)| async move {
             let mut watch = watch?;
@@ -193,9 +194,13 @@ impl CallPricing {
                     let chunk = watch.observe(chunk);
                     Some((Ok(chunk), (chunks, Some(watch))))
                 }
-                Some(Err(error)) => Some((Err(error), (chunks, None))),
+                Some(Err(error)) => {
+                    watch.ended = true;
+                    Some((Err(error), (chunks, None)))
+                }
                 None => {
                     watch.settle();
+                    watch.ended = true;
                     None
                 }
             }
@@ -279,6 +284,15 @@ struct StreamWatch {
     /// The last event of the stream's terminal region was a `message_delta`. Main re-tokenizes a stream that ended
     /// anywhere else (`_stream_was_interrupted`), so only such a stream is priced here
     delta_last: bool,
+    ended: bool,
+}
+
+impl Drop for StreamWatch {
+    fn drop(&mut self) {
+        if !self.ended && self.meter.settles_on_drop() {
+            self.settle_collected();
+        }
+    }
 }
 
 impl StreamWatch {
@@ -339,7 +353,13 @@ impl StreamWatch {
     /// stream ends. Main's assembled stream response drops the usage's `service_tier`, so the served tier never reaches
     /// its price and the request alone decides it
     fn settle(&mut self) {
-        if !self.delta_last || self.meter.settled().is_some() {
+        if self.delta_last {
+            self.settle_collected();
+        }
+    }
+
+    fn settle_collected(&mut self) {
+        if self.usage.is_empty() || self.meter.settled().is_some() {
             return;
         }
         let priced = serde_json::from_value::<MessagesUsage>(Value::Object(self.usage.clone()))
@@ -806,5 +826,30 @@ mod tests {
         assert!(delivered.last().unwrap().is_err());
         assert_eq!(meter.settled(), None);
         assert!(recording.calls().is_empty());
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_disconnect_prices_collected_usage_when_requested(recording: Arc<Recording>) {
+        let case = case("anthropic_stream");
+        let meter = StreamMeter::default();
+        meter.enable_partial_settlement();
+        let start = bytes::Bytes::from_static(b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"test\",\"usage\":{\"input_tokens\":4,\"output_tokens\":2}}}\n\n");
+        let mut chunks = call_pricing(&recording, &case, RequestedPricing::default())
+            .metered_stream(
+                meter.clone(),
+                futures_util::stream::once(async { Ok(start) }).boxed(),
+            );
+        assert!(chunks.next().await.unwrap().is_ok());
+        assert!(meter.settled().is_none());
+
+        drop(chunks);
+
+        let [priced]: [PricedCall; 1] = recording.calls().try_into().unwrap();
+        assert_eq!(
+            (priced.usage.prompt_tokens, priced.usage.output.text),
+            (4, 2)
+        );
+        assert_eq!(meter.settled().unwrap().receipt.total, total(&priced.usage));
     }
 }

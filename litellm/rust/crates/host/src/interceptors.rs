@@ -1,5 +1,8 @@
 use std::future::Future;
-use std::sync::{Arc, OnceLock};
+use std::sync::{
+    Arc, OnceLock,
+    atomic::{AtomicBool, Ordering},
+};
 
 use bytes::Bytes;
 use serde_json::Value;
@@ -107,19 +110,33 @@ pub struct PricedCost {
     pub data_residency: Option<String>,
 }
 
-/// Where a stream's route leaves its price once the usage is final. It stays empty for a stream that ended before
-/// its usage did, or one the route could not price, and the host then prices the call itself.
+/// Where a stream's route leaves its price once the usage is final, or on drop when requested
+/// by the host. It stays empty when the route could not price the collected usage.
 #[derive(Clone, Default)]
-pub struct StreamMeter(Arc<OnceLock<PricedCost>>);
+pub struct StreamMeter(Arc<StreamPrice>);
+
+#[derive(Default)]
+struct StreamPrice {
+    priced: OnceLock<PricedCost>,
+    settle_on_drop: AtomicBool,
+}
 
 impl StreamMeter {
     /// Keeps the first price, so a later event never replaces one the host may already have read
     pub fn settle(&self, priced: PricedCost) {
-        let _ = self.0.set(priced);
+        let _ = self.0.priced.set(priced);
     }
 
     pub fn settled(&self) -> Option<&PricedCost> {
-        self.0.get()
+        self.0.priced.get()
+    }
+
+    pub fn enable_partial_settlement(&self) {
+        self.0.settle_on_drop.store(true, Ordering::Relaxed);
+    }
+
+    pub fn settles_on_drop(&self) -> bool {
+        self.0.settle_on_drop.load(Ordering::Relaxed)
     }
 }
 
