@@ -51,7 +51,10 @@ fn charged(holder: &Holder<NativeRows>) -> Option<&'static str> {
         .or_else(|| holder.membership().and_then(unserved_membership))
         .or_else(|| match (team, user.and_then(Named::stored)) {
             (Some(Team::Row(team)), _)
-                if !team.budget_limits.is_empty() || !team.model_max_budget.is_empty() =>
+                if !team.budget_limits.is_empty()
+                    || !team.model_max_budget.is_empty()
+                    || team.litellm_model_table.is_some()
+                    || team.router_settings.is_some() =>
             {
                 None
             }
